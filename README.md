@@ -18,6 +18,22 @@
 - 查询可用 `extra` 带临时听记试接，**只参与本次计算、不落库**，
   因此每次查询都基于同一份已提交听记和确认。
 
+## 单句试接与正式记入（结果复用）
+
+提词员有时先“试接一句”，听清后再正式记入：
+
+- `POST /scripts/{id}/trial` 按**当前已提交状态**临时追加一句整串推算，
+  试接那句**不落库**；每个台本只在**内存**留存最近一次**有解**试接的结果
+  （再次有解试接会覆盖；无解试接不覆盖旧结果）。
+- 随后 `POST /scripts/{id}/heard` 正式记入时，若**角色和原文与留存试接一致**，
+  且其间的听记、回听确认（pin）、`max_gap`、台本内容都**没有生效改动**
+  （以状态摘要比对），则**跳过求解直接沿用试接结果**，响应中
+  `reused_trial=true`；依据已变或没有可用结果时，按正式写入**当时的已提交
+  状态重算**，`reused_trial=false`。
+- **被退回的改动**随事务回滚、不改已提交状态，因此不影响复用。
+- 正式记入无解仍**整笔退回**；记入成功照原接口返回包含新听记的查询结果。
+- 试接缓存仅存于进程内存，**重启后清空**；重启后可重新试接、重新求解。
+
 ## 启动（Docker Compose）
 
 ```bash
@@ -49,6 +65,15 @@ uvicorn app.main:app --reload
 5. 再记一句怎么都接不上的 → **409 整笔退回**，`GET /scripts/demo/query` 不变
 6. `POST /scripts/demo/reset` 恢复演示初始状态
 
+### 试接后正式记入演示（/docs 可直接 Try it out）
+
+1. `POST /scripts/demo/trial` `{"role":"周朴园","text":"来人。"}`
+   → 试接不落库（`heard_count=0`、`transient_extra_count=1`），有解结果已留存。
+2. `POST /scripts/demo/heard` 同一句 → 状态未变，**跳过求解沿用试接**，
+   响应 `reused_trial=true`，且返回包含新听记的完整查询结果。
+3. 若在两步之间做过听记改正、pin/unpin 或调整 `max_gap`，再记入同句时
+   `reused_trial=false`，按当时状态重新求解；被 409 退回的改动不影响复用。
+
 ## 主要接口
 
 | 方法 | 路径 | 说明 |
@@ -58,7 +83,8 @@ uvicorn app.main:app --reload
 | PATCH | `/scripts/{id}/max-gap` | 调整最大漏句数（导致无解则退回） |
 | GET | `/scripts/{id}/query` | 查询当前可能落点与提词 |
 | POST | `/scripts/{id}/query` | 带 `extra` 临时听记查询（不落库） |
-| POST | `/scripts/{id}/heard` | 新记一条听记（无解则 409 退回） |
+| POST | `/scripts/{id}/trial` | 单句试接（不落库；留存最近一次有解试接，供记入复用） |
+| POST | `/scripts/{id}/heard` | 新记一条听记（命中留存试接且状态未变则沿用；无解则 409 退回） |
 | PUT | `/scripts/{id}/heard/{seq}` | 改正听记（无解则退回） |
 | PUT | `/scripts/{id}/heard/{seq}/pin` | 回听确认台本编号（不符 422 / 无解 409 退回） |
 | DELETE | `/scripts/{id}/heard/{seq}/pin` | 撤销确认 |
@@ -74,16 +100,19 @@ python -m pytest tests/ -q
 
 - `tests/test_solver.py`：求解器纯函数单测（重句、窗口边界、pin、无解）。
 - `tests/test_api.py`：API 全流程（临时 SQLite），含回滚与临时听记不落库。
+- `tests/test_trial.py`：单句试接与正式记入复用（未变跳过求解、
+  pin/max_gap 变更后重算、退回不影响复用、重启缓存清空）。
 
 ## 目录结构
 
 ```
 app/
-  solver.py   核心求解器（纯函数，可达集合 DP）
-  db.py       SQLAlchemy 模型与会话
-  schemas.py  Pydantic 请求/响应模型
-  seed.py     演示台本（含重句）
-  main.py     FastAPI 路由与“操作→重算→无解回滚”事务
-tests/        pytest 测试
+  solver.py     核心求解器（纯函数，可达集合 DP）
+  trial_cache.py 单句试接的进程内留存（每台本仅最近一次有解试接）
+  db.py         SQLAlchemy 模型与会话
+  schemas.py    Pydantic 请求/响应模型
+  seed.py       演示台本（含重句）
+  main.py       FastAPI 路由、试接复用与“操作→重算→无解回滚”事务
+tests/          pytest 测试
 Dockerfile, docker-compose.yml, requirements.txt
 ```

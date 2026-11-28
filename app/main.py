@@ -3,10 +3,19 @@
 事务约定：新记 / 更正 / 确认 / 改 max_gap 都是“先落库再整串重算”，
 若重算无解或确认非法，则回滚整个事务，原记录与原提词保持不变，
 并通过 409/422 返回回滚前状态的查询结果。
+
+单句试接（POST /scripts/{id}/trial）：按一份**已提交状态**临时追加一句试算，
+试接那句不落库；每个台本只在内存留存最近一次**有解**试接的结果。
+随后正式记入（POST /scripts/{id}/heard）时，若角色/原文与留存试接一致，
+且其间听记、回听确认、max_gap、台本内容均无生效改动（状态摘要一致），
+则跳过求解直接沿用试接结果；依据已变或没有可用结果则按当时状态重算。
+被退回的改动不改已提交状态，不影响复用；进程重启后缓存清空，可重新求解。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -14,7 +23,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import seed
+from . import seed, trial_cache
 from .db import Base, HeardRecord, Script, ScriptLine, SessionLocal, engine
 from .schemas import (
     CandidateOut,
@@ -29,11 +38,14 @@ from .schemas import (
     ScriptCreate,
     ScriptOut,
 )
-from .solver import Heard, Line, SolverError, solve
+from .solver import Heard, Line, SolveResult, SolverError, solve
+from .trial_cache import TrialEntry
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 试接缓存只存在于进程内存，启动时必然为空；显式清空也便于测试隔离
+    trial_cache.clear_all()
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
         if db.get(Script, seed.DEMO_SCRIPT_ID) is None:
@@ -83,6 +95,18 @@ app = FastAPI(
 
 查询时想继续试记，用 `POST /scripts/{id}/query` 在 `extra` 里带临时听记，
 **只参与本次计算、不写入数据库**，因此每次查询都基于同一份已提交数据。
+
+### 单句试接 → 正式记入（试接结果复用）
+
+1. `POST /scripts/{id}/trial` 先**试接一句**：按当前已提交状态临时追加
+   角色+原文进行整串推算，试接那句不入库；有解时该结果在内存中按台本留存
+   （同台本只留最近一次有解试接，无解不覆盖）。
+2. 随后 `POST /scripts/{id}/heard` **正式记入**同角色同原文的一句时，
+   若其间听记、回听确认、`max_gap`、台本内容均无生效改动，则**跳过求解**
+   直接沿用试接结果，响应中 `reused_trial=true`；依据已变（或重启后缓存
+   已空、无可用试接）则按正式写入当时的已提交状态重算。
+3. 被退回的改动不改已提交状态，不影响复用；正式记入无解仍**整笔退回**。
+   试接缓存仅存于内存，进程重启后清空，重启后可重新求解。
 """,
 )
 
@@ -124,11 +148,28 @@ def _domain_heard(records: list[HeardRecord], extras: list[HeardCreate] | None =
     return heard
 
 
-def _build_result(script: Script,
-                  records: list[HeardRecord],
-                  extras: list[HeardCreate] | None = None) -> QueryResultOut:
-    result = solve(_domain_lines(script), _domain_heard(records, extras),
-                   script.max_gap)
+def _state_digest(script: Script, records: list[HeardRecord]) -> str:
+    """已提交状态摘要：台本行文、max_gap 与全部听记（含回听确认）。
+
+    试接留存的就是“按当时已提交状态算出的结果”。正式记入时重算此摘要，
+    与试接时的摘要比对：一致说明其间没有任何生效改动，可直接复用；
+    任何听记增删改、pin/unpin、max_gap 调整、台本内容变化都会改变摘要。
+    被退回的改动已随事务回滚，不会改变这里参与摘要的已提交数据。
+    """
+    payload = {
+        "lines": [[l.line_no, l.role, l.text] for l in script.lines],
+        "max_gap": script.max_gap,
+        "heard": [
+            [r.seq, r.role, r.text, r.pinned_line_no] for r in records
+        ],
+    }
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _result_to_out(script: Script, records: list[HeardRecord],
+                   result: SolveResult, transient_extra_count: int = 0,
+                   reused_trial: bool = False) -> QueryResultOut:
     return QueryResultOut(
         script_id=script.id,
         max_gap=script.max_gap,
@@ -142,8 +183,20 @@ def _build_result(script: Script,
                      pinned_line_no=r.pinned_line_no)
             for r in records
         ],
-        transient_extra_count=len(extras or []),
+        transient_extra_count=transient_extra_count,
+        reused_trial=reused_trial,
     )
+
+
+def _build_result(script: Script,
+                  records: list[HeardRecord],
+                  extras: list[HeardCreate] | None = None,
+                  reused_trial: bool = False) -> QueryResultOut:
+    result = solve(_domain_lines(script), _domain_heard(records, extras),
+                   script.max_gap)
+    return _result_to_out(script, records, result,
+                          transient_extra_count=len(extras or []),
+                          reused_trial=reused_trial)
 
 
 def _current_records(db: Session, script_id: str) -> list[HeardRecord]:
@@ -265,6 +318,9 @@ def reset_demo(db: Session = Depends(get_db)) -> ScriptOut:
     if existing is not None:
         db.delete(existing)
         db.flush()
+    # 重置会整体替换台本：显式清掉该台本的试接留存（状态摘要也会使其失配，
+    # 这里清空让“重置后无可用试接”更直观）
+    trial_cache.clear(seed.DEMO_SCRIPT_ID)
     script = Script(
         id=seed.DEMO_SCRIPT_ID,
         title=seed.DEMO_TITLE,
@@ -302,16 +358,71 @@ def query_with_extra(script_id: str, payload: QueryRequest,
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
 
 
+@app.post("/scripts/{script_id}/trial", response_model=QueryResultOut,
+          tags=["trial"],
+          summary="单句试接（不落库；按台本留存最近一次有解试接，供正式记入复用）")
+def trial_heard(script_id: str, payload: HeardCreate,
+                db: Session = Depends(get_db)) -> QueryResultOut:
+    """试接一句：按当前已提交状态临时追加一句整串推算，试接句不写入数据库。
+
+    - 有解：把结果按台本留存在内存（同台本只留最近一次有解试接），
+      之后正式记入同角色同原文且已提交状态未变时可直接复用，无需再求解。
+    - 无解 / 输入非法：不覆盖此前留存的有解试接，也不写入任何数据。
+    - 进程重启后留存清空，可重新试接 / 重新求解。
+    """
+    script = _load_script(db, script_id)
+    records = _current_records(db, script_id)
+    try:
+        result = solve(_domain_lines(script),
+                       _domain_heard(records, [payload]),
+                       script.max_gap)
+    except SolverError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    if result.solvable:
+        trial_cache.save_trial(
+            script_id,
+            TrialEntry(
+                role=payload.role,
+                text=payload.text,
+                state_digest=_state_digest(script, records),
+                result=result,
+            ),
+        )
+    return _result_to_out(script, records, result, transient_extra_count=1)
+
+
 # ---------- 听记：写入（均带无解回滚） ----------
 
 @app.post("/scripts/{script_id}/heard", response_model=QueryResultOut,
           status_code=201, tags=["heard"],
-          summary="新记一条听记（使整串无解则整笔退回）")
+          summary="新记一条听记（与留存试接一致且状态未变则沿用试接；无解则整笔退回）")
 def add_heard(script_id: str, payload: HeardCreate,
               db: Session = Depends(get_db)) -> QueryResultOut:
     script = _load_script(db, script_id)
     records = _current_records(db, script_id)
     next_seq = max((r.seq for r in records), default=0) + 1
+
+    # 复用判定以正式写入“当时”的已提交状态为准：摘要覆盖听记、回听确认、
+    # max_gap 与台本内容。并发改动 / 已生效的更正确认都会让摘要失配而走重算；
+    # 被退回的改动已回滚，已提交状态不变，摘要仍一致，不影响复用。
+    entry = trial_cache.get_trial(script_id)
+    reuse = (
+        entry is not None
+        and entry.role == payload.role
+        and entry.text == payload.text
+        and entry.state_digest == _state_digest(script, records)
+    )
+    if reuse:
+        # 依据未变且试接有解：跳过 solve，直接沿用试接结果落库
+        record = HeardRecord(script_id=script_id, seq=next_seq,
+                             role=payload.role, text=payload.text)
+        db.add(record)
+        db.commit()
+        # 试接句已转为正式听记，该台本不再有未落地的试接留存
+        trial_cache.clear(script_id)
+        committed = _current_records(db, script_id)
+        return _result_to_out(script, committed, entry.result, reused_trial=True)
+
     record = HeardRecord(script_id=script_id, seq=next_seq,
                          role=payload.role, text=payload.text)
     db.add(record)
@@ -329,6 +440,8 @@ def add_heard(script_id: str, payload: HeardCreate,
         _reject(db, script_id, status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc),
                 "add_heard")
     db.commit()
+    # 落库成功后该台本状态已变，旧试接（若有）依据失效，显式清空
+    trial_cache.clear(script_id)
     return _build_result(script, records)
 
 

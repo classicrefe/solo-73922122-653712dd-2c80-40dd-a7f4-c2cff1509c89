@@ -96,6 +96,13 @@ class QueryResultOut(BaseModel):
     transient_extra_count: int = Field(
         0, description="本次查询临时追加、未入库的听记条数"
     )
+    reused_trial: bool = Field(
+        False,
+        description=(
+            "本次结果是否直接沿用了此前单句试接的留存结果而未重新求解"
+            "（仅 POST /heard 且试接与已提交状态均未变时为 true）"
+        ),
+    )
 
 
 class ScriptOut(BaseModel):
